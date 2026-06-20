@@ -422,10 +422,12 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 1)
               if (wpass > 0) bar_sync_t<2, MATH_THREADS>();
               Fp8WeightQuad wq =
                   quantize_weight_quad_for_pass<KV::SCALE_FORMAT>(wn00, wn01, wn10, wn11, wpass);
-              wfp8[gid * (BI + 16) + e0i] = wq.h0_e0;
-              wfp8[gid * (BI + 16) + e1i] = wq.h0_e1;
-              wfp8[(gid + 8) * (BI + 16) + e0i] = wq.h1_e0;
-              wfp8[(gid + 8) * (BI + 16) + e1i] = wq.h1_e1;
+              const int wrow0 = wfp8_row_xor(gid);
+              const int wrow1 = wfp8_row_xor(gid + 8);
+              wfp8[wrow0 * (BI + 16) + e0i] = wq.h0_e0;
+              wfp8[wrow0 * (BI + 16) + e1i] = wq.h0_e1;
+              wfp8[wrow1 * (BI + 16) + e0i] = wq.h1_e0;
+              wfp8[wrow1 * (BI + 16) + e1i] = wq.h1_e1;
               bar_sync_t<2, MATH_THREADS>();
 
 #pragma unroll
@@ -435,7 +437,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 1)
                 for (int kstep = 0; kstep < CT::XV_KSTEPS; kstep++) {
                   int ko = kstep * 32;
                   uint32_t a0, a1, a2, a3, b0, b1;
-                  ldmatrix_load_A_fp8(a0, a1, a2, a3, wfp8 + ko, BI + 16, lane);
+                  ldmatrix_load_A_fp8_layout<true>(a0, a1, a2, a3, wfp8 + ko, BI + 16, lane);
                   d2_load_b_fp8<KV::KV_SMEM_STRIDE>(b0, b1, kv_smem, kstep * 32, dim, lane);
                   MmaFp8Result r = mma_fp8_m16n8k32(a0, a1, a2, a3, b0, b1, xv_acc[nt][0],
                                                     xv_acc[nt][1], xv_acc[nt][2], xv_acc[nt][3]);
@@ -470,10 +472,12 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 1)
             __nv_fp8_e4m3 f01(fmaxf(-FP8_MAX, fminf(FP8_MAX, ws01 * si0)));
             __nv_fp8_e4m3 f10(fmaxf(-FP8_MAX, fminf(FP8_MAX, ws10 * si1)));
             __nv_fp8_e4m3 f11(fmaxf(-FP8_MAX, fminf(FP8_MAX, ws11 * si1)));
-            wfp8[gid * (BI + 16) + e0i] = f00.__x;
-            wfp8[gid * (BI + 16) + e1i] = f01.__x;
-            wfp8[(gid + 8) * (BI + 16) + e0i] = f10.__x;
-            wfp8[(gid + 8) * (BI + 16) + e1i] = f11.__x;
+            const int wrow0 = wfp8_row_xor(gid);
+            const int wrow1 = wfp8_row_xor(gid + 8);
+            wfp8[wrow0 * (BI + 16) + e0i] = f00.__x;
+            wfp8[wrow0 * (BI + 16) + e1i] = f01.__x;
+            wfp8[wrow1 * (BI + 16) + e0i] = f10.__x;
+            wfp8[wrow1 * (BI + 16) + e1i] = f11.__x;
           }
           bar_sync_t<2, MATH_THREADS>();
 
@@ -491,7 +495,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 1)
               for (int kstep = 0; kstep < CT::XV_KSTEPS; kstep++) {
                 int ko = kstep * 32;
                 uint32_t a0, a1, a2, a3, b0, b1;
-                ldmatrix_load_A_fp8(a0, a1, a2, a3, wfp8 + ko, BI + 16, lane);
+                ldmatrix_load_A_fp8_layout<true>(a0, a1, a2, a3, wfp8 + ko, BI + 16, lane);
                 d2_load_b_fp8<KV::KV_SMEM_STRIDE>(b0, b1, kv_smem, kstep * 32, dim, lane);
                 MmaFp8Result r =
                     mma_fp8_m16n8k32(a0, a1, a2, a3, b0, b1, xv[0], xv[1], xv[2], xv[3]);
@@ -759,9 +763,9 @@ __device__ __forceinline__ void prefill_mg_impl(
               io_gather_scales<MT, PAGE_BLOCK_SIZE>(sm.kv_scale_buf((ti + 1) & 1), next_idx,
                                                     KV_cache, io_tid, stride_kv_block);
               __threadfence_block();
-              io_bulk_gather_tile<MT, PAGE_BLOCK_SIZE, true>(sm.kv_buf((ti + 1) & 1), next_idx,
-                                                             KV_cache, sm.mbar_kv((ti + 1) & 1),
-                                                             io_tid, stride_kv_block, kv_l2_policy);
+              io_bulk_gather_tile<MT, PAGE_BLOCK_SIZE, true>(
+                  sm.kv_buf((ti + 1) & 1), next_idx, KV_cache, sm.mbar_kv((ti + 1) & 1), io_tid,
+                  stride_kv_block, kv_l2_policy);
             } else {
               io_gather_scales<MT, PAGE_BLOCK_SIZE_EXTRA>(sm.kv_scale_buf((ti + 1) & 1), next_idx,
                                                           KV_cache_extra, io_tid,
@@ -776,9 +780,9 @@ __device__ __forceinline__ void prefill_mg_impl(
             io_gather_scales<MT, PAGE_BLOCK_SIZE>(sm.kv_scale_buf((ti + 1) & 1), next_idx, KV_cache,
                                                   io_tid, stride_kv_block);
             __threadfence_block();
-            io_bulk_gather_tile<MT, PAGE_BLOCK_SIZE, true>(sm.kv_buf((ti + 1) & 1), next_idx,
-                                                           KV_cache, sm.mbar_kv((ti + 1) & 1),
-                                                           io_tid, stride_kv_block, kv_l2_policy);
+            io_bulk_gather_tile<MT, PAGE_BLOCK_SIZE, true>(
+                sm.kv_buf((ti + 1) & 1), next_idx, KV_cache, sm.mbar_kv((ti + 1) & 1), io_tid,
+                stride_kv_block, kv_l2_policy);
           }
         }
         bar_sync_t<1, BLOCK_THREADS>();
@@ -793,9 +797,9 @@ __device__ __forceinline__ void prefill_mg_impl(
             io_gather_scales<MT, PAGE_BLOCK_SIZE>(sm.kv_scale_buf(buf), tile_idx, KV_cache, io_tid,
                                                   stride_kv_block);
             __threadfence_block();
-            io_bulk_gather_tile<MT, PAGE_BLOCK_SIZE, true>(sm.kv_buf(buf), tile_idx, KV_cache,
-                                                           sm.mbar_kv(buf), io_tid, stride_kv_block,
-                                                           kv_l2_policy);
+            io_bulk_gather_tile<MT, PAGE_BLOCK_SIZE, true>(
+                sm.kv_buf(buf), tile_idx, KV_cache, sm.mbar_kv(buf), io_tid, stride_kv_block,
+                kv_l2_policy);
           } else {
             io_gather_scales<MT, PAGE_BLOCK_SIZE_EXTRA>(
                 sm.kv_scale_buf(buf), tile_idx, KV_cache_extra, io_tid, stride_kv_block_extra);
@@ -809,9 +813,9 @@ __device__ __forceinline__ void prefill_mg_impl(
           io_gather_scales<MT, PAGE_BLOCK_SIZE>(sm.kv_scale_buf(buf), tile_idx, KV_cache, io_tid,
                                                 stride_kv_block);
           __threadfence_block();
-          io_bulk_gather_tile<MT, PAGE_BLOCK_SIZE, true>(sm.kv_buf(buf), tile_idx, KV_cache,
-                                                         sm.mbar_kv(buf), io_tid, stride_kv_block,
-                                                         kv_l2_policy);
+          io_bulk_gather_tile<MT, PAGE_BLOCK_SIZE, true>(
+              sm.kv_buf(buf), tile_idx, KV_cache, sm.mbar_kv(buf), io_tid, stride_kv_block,
+              kv_l2_policy);
         }
       };
 
@@ -998,13 +1002,15 @@ __device__ __forceinline__ void prefill_mg_impl(
 
           {
             int e0 = qk_nb + tid * 2, e1 = e0 + 1;
-            if (ib[e0] < 0) {
-              qk[0] = -1e30f;
-              qk[2] = -1e30f;
-            }
-            if (ib[e1] < 0) {
-              qk[1] = -1e30f;
-              qk[3] = -1e30f;
+            if constexpr (!(ASSUME_FULL_TILES && !DUAL_CACHE)) {
+              if (ib[e0] < 0) {
+                qk[0] = -1e30f;
+                qk[2] = -1e30f;
+              }
+              if (ib[e1] < 0) {
+                qk[1] = -1e30f;
+                qk[3] = -1e30f;
+              }
             }
             if constexpr (DUAL_CACHE && !ASSUME_FULL_TILES) {
               if (is_main) {
@@ -1144,13 +1150,15 @@ __device__ __forceinline__ void prefill_mg_impl(
           // (ti-main_ni)*BI+e vs topk_len_extra).
           {
             int e0 = qk_nb + tid * 2, e1 = e0 + 1;
-            if (ib[e0] < 0) {
-              qk[0] = -1e30f;
-              qk[2] = -1e30f;
-            }
-            if (ib[e1] < 0) {
-              qk[1] = -1e30f;
-              qk[3] = -1e30f;
+            if constexpr (!(ASSUME_FULL_TILES && !DUAL_CACHE)) {
+              if (ib[e0] < 0) {
+                qk[0] = -1e30f;
+                qk[2] = -1e30f;
+              }
+              if (ib[e1] < 0) {
+                qk[1] = -1e30f;
+                qk[3] = -1e30f;
+              }
             }
             if constexpr (DUAL_CACHE && !ASSUME_FULL_TILES) {
               if (is_main) {
@@ -1294,81 +1302,160 @@ __device__ __forceinline__ void prefill_mg_impl(
       }
       bar_sync_t<2, MATH_THREADS>();
 
-      // Normalize w_head_sc_all (both groups)
-      for (int i = threadIdx.x; i < MG_N_HG * CT::N_V_CHUNKS * HPB; i += MATH_THREADS)
-        sm.w_head_sc_all()[i] = fmaxf(sm.w_head_sc_all()[i], 1e-10f) / FP8_MAX;
-      bar_sync_t<2, MATH_THREADS>();
+      if constexpr (!(KV::SCALE_FORMAT == ScaleFormat::ARBITRARY_FP32 && MG_N_HG == 1 &&
+                      !DUAL_CACHE)) {
+        // Normalize w_head_sc_all (both groups)
+        for (int i = threadIdx.x; i < MG_N_HG * CT::N_V_CHUNKS * HPB; i += MATH_THREADS)
+          sm.w_head_sc_all()[i] = fmaxf(sm.w_head_sc_all()[i], 1e-10f) / FP8_MAX;
+        bar_sync_t<2, MATH_THREADS>();
+      }
 
       // ── XV nope MMA (per-vc barrier, D2 direct B) ────────────
       {
         if constexpr (KV::SCALE_FORMAT == ScaleFormat::ARBITRARY_FP32) {
+          if constexpr (MG_N_HG == 1 && !DUAL_CACHE) {
 #pragma unroll
-          for (int vc = 0; vc < CT::N_V_CHUNKS; vc++) {
-            uint8_t* wfp8_parity = sm.w_fp8() + (vc & 1) * SMG::WFP8_PARITY_STRIDE;
-            float vsc0 = vsc_cache[vc][0], vsc1 = vsc_cache[vc][1];
-            float xv_acc[MG_N_HG][CT::NT_PER_WARP_XV][4] = {0};
-#pragma unroll
-            for (int wpass = 0; wpass < 2; ++wpass) {
-              if (wpass > 0) bar_sync_t<2, MATH_THREADS>();
-#pragma unroll
-              for (int g = 0; g < MG_N_HG; g++) {
-                float* vc_sc = sm.w_head_sc_all() + g * SMG::WSC_GRP_STRIDE + vc * HPB;
-                uint8_t* cur_wfp8 = wfp8_parity + g * SMG::WFP8_GRP_SIZE;
-                float si0 = 1.f / vc_sc[gid], si1 = 1.f / vc_sc[gid + 8];
-                float w0 = w_grp[g][0], w1 = w_grp[g][1];
-                float w2 = w_grp[g][2], w3 = w_grp[g][3];
-                float wn00 = w0 * vsc0 * si0, wn01 = w1 * vsc1 * si0;
-                float wn10 = w2 * vsc0 * si1, wn11 = w3 * vsc1 * si1;
-                Fp8WeightQuad wq =
-                    quantize_weight_quad_for_pass<KV::SCALE_FORMAT>(wn00, wn01, wn10, wn11, wpass);
-                int wrow0 = gid, wrow1 = gid + 8;
-                if constexpr (USE_WFP8_ROW_XOR) {
-                  wrow0 = wfp8_row_xor(wrow0);
-                  wrow1 = wfp8_row_xor(wrow1);
-                }
-                cur_wfp8[wrow0 * (BI + 16) + e0i] = wq.h0_e0;
-                cur_wfp8[wrow0 * (BI + 16) + e1i] = wq.h0_e1;
-                cur_wfp8[wrow1 * (BI + 16) + e0i] = wq.h1_e0;
-                cur_wfp8[wrow1 * (BI + 16) + e1i] = wq.h1_e1;
+            for (int vc = 0; vc < CT::N_V_CHUNKS; vc++) {
+              uint8_t* wfp8_parity = sm.w_fp8() + (vc & 1) * SMG::WFP8_PARITY_STRIDE;
+              uint8_t* cur_wfp8_p0 = wfp8_parity;
+              uint8_t* cur_wfp8_p1 = wfp8_parity + SMG::WFP8_GRP_SIZE;
+              float* vc_sc = sm.w_head_sc_all() + vc * HPB;
+              float sc0 = fmaxf(vc_sc[gid], 1e-10f) / FP8_MAX;
+              float sc1 = fmaxf(vc_sc[gid + 8], 1e-10f) / FP8_MAX;
+              float si0 = 1.f / sc0, si1 = 1.f / sc1;
+              float vsc0 = vsc_cache[vc][0], vsc1 = vsc_cache[vc][1];
+              float w0 = w_grp[0][0], w1 = w_grp[0][1];
+              float w2 = w_grp[0][2], w3 = w_grp[0][3];
+              float wn00 = w0 * vsc0 * si0, wn01 = w1 * vsc1 * si0;
+              float wn10 = w2 * vsc0 * si1, wn11 = w3 * vsc1 * si1;
+              Fp8WeightQuad wq0 =
+                  quantize_weight_quad_for_pass<KV::SCALE_FORMAT>(wn00, wn01, wn10, wn11, 0);
+              Fp8WeightQuad wq1 =
+                  quantize_weight_quad_for_pass<KV::SCALE_FORMAT>(wn00, wn01, wn10, wn11, 1);
+              int wrow0 = gid, wrow1 = gid + 8;
+              if constexpr (USE_WFP8_ROW_XOR) {
+                wrow0 = wfp8_row_xor(wrow0);
+                wrow1 = wfp8_row_xor(wrow1);
               }
+              cur_wfp8_p0[wrow0 * (BI + 16) + e0i] = wq0.h0_e0;
+              cur_wfp8_p0[wrow0 * (BI + 16) + e1i] = wq0.h0_e1;
+              cur_wfp8_p0[wrow1 * (BI + 16) + e0i] = wq0.h1_e0;
+              cur_wfp8_p0[wrow1 * (BI + 16) + e1i] = wq0.h1_e1;
+              cur_wfp8_p1[wrow0 * (BI + 16) + e0i] = wq1.h0_e0;
+              cur_wfp8_p1[wrow0 * (BI + 16) + e1i] = wq1.h0_e1;
+              cur_wfp8_p1[wrow1 * (BI + 16) + e0i] = wq1.h1_e0;
+              cur_wfp8_p1[wrow1 * (BI + 16) + e1i] = wq1.h1_e1;
               bar_sync_t<2, MATH_THREADS>();
 
+              float xv_acc[CT::NT_PER_WARP_XV][4] = {0};
 #pragma unroll
-              for (int g = 0; g < MG_N_HG; g++) {
-                uint8_t* cur_wfp8 = wfp8_parity + g * SMG::WFP8_GRP_SIZE;
+              for (int nt = 0; nt < CT::NT_PER_WARP_XV; nt++) {
+                int dim = vc * CT::V_CHUNK + mwarp * (CT::NT_PER_WARP_XV * 8) + nt * 8;
 #pragma unroll
-                for (int nt = 0; nt < CT::NT_PER_WARP_XV; nt++) {
-                  int dim = vc * CT::V_CHUNK + mwarp * (CT::NT_PER_WARP_XV * 8) + nt * 8;
-#pragma unroll
-                  for (int kstep = 0; kstep < CT::XV_KSTEPS; kstep++) {
-                    int ko = kstep * 32;
-                    uint32_t a0, a1, a2, a3, b0, b1;
-                    ldmatrix_load_A_fp8_layout<USE_WFP8_ROW_XOR>(a0, a1, a2, a3, cur_wfp8 + ko,
-                                                                 BI + 16, lane);
-                    d2_load_b_fp8<KV::KV_SMEM_STRIDE>(b0, b1, kv_smem, kstep * 32, dim, lane);
-                    MmaFp8Result r =
-                        mma_fp8_m16n8k32(a0, a1, a2, a3, b0, b1, xv_acc[g][nt][0], xv_acc[g][nt][1],
-                                         xv_acc[g][nt][2], xv_acc[g][nt][3]);
-                    xv_acc[g][nt][0] = r.d0;
-                    xv_acc[g][nt][1] = r.d1;
-                    xv_acc[g][nt][2] = r.d2;
-                    xv_acc[g][nt][3] = r.d3;
-                  }
+                for (int kstep = 0; kstep < CT::XV_KSTEPS; kstep++) {
+                  int ko = kstep * 32;
+                  uint32_t a0, a1, a2, a3, b0, b1;
+                  d2_load_b_fp8<KV::KV_SMEM_STRIDE>(b0, b1, kv_smem, kstep * 32, dim, lane);
+                  ldmatrix_load_A_fp8_layout<USE_WFP8_ROW_XOR>(a0, a1, a2, a3,
+                                                               cur_wfp8_p0 + ko, BI + 16, lane);
+                  MmaFp8Result r =
+                      mma_fp8_m16n8k32(a0, a1, a2, a3, b0, b1, xv_acc[nt][0], xv_acc[nt][1],
+                                       xv_acc[nt][2], xv_acc[nt][3]);
+                  xv_acc[nt][0] = r.d0;
+                  xv_acc[nt][1] = r.d1;
+                  xv_acc[nt][2] = r.d2;
+                  xv_acc[nt][3] = r.d3;
+
+                  ldmatrix_load_A_fp8_layout<USE_WFP8_ROW_XOR>(a0, a1, a2, a3,
+                                                               cur_wfp8_p1 + ko, BI + 16, lane);
+                  r =
+                      mma_fp8_m16n8k32(a0, a1, a2, a3, b0, b1, xv_acc[nt][0], xv_acc[nt][1],
+                                       xv_acc[nt][2], xv_acc[nt][3]);
+                  xv_acc[nt][0] = r.d0;
+                  xv_acc[nt][1] = r.d1;
+                  xv_acc[nt][2] = r.d2;
+                  xv_acc[nt][3] = r.d3;
                 }
               }
-            }
 
-#pragma unroll
-            for (int g = 0; g < MG_N_HG; g++) {
-              float* vc_sc = sm.w_head_sc_all() + g * SMG::WSC_GRP_STRIDE + vc * HPB;
 #pragma unroll
               for (int nt = 0; nt < CT::NT_PER_WARP_XV; nt++) {
                 int ti_acc = vc * CT::NT_PER_WARP_XV + nt;
-                float sc0 = vc_sc[gid], sc1 = vc_sc[gid + 8];
-                acc_o[g][ti_acc][0] += xv_acc[g][nt][0] * sc0;
-                acc_o[g][ti_acc][1] += xv_acc[g][nt][1] * sc0;
-                acc_o[g][ti_acc][2] += xv_acc[g][nt][2] * sc1;
-                acc_o[g][ti_acc][3] += xv_acc[g][nt][3] * sc1;
+                acc_o[0][ti_acc][0] += xv_acc[nt][0] * sc0;
+                acc_o[0][ti_acc][1] += xv_acc[nt][1] * sc0;
+                acc_o[0][ti_acc][2] += xv_acc[nt][2] * sc1;
+                acc_o[0][ti_acc][3] += xv_acc[nt][3] * sc1;
+              }
+            }
+          } else {
+#pragma unroll
+            for (int vc = 0; vc < CT::N_V_CHUNKS; vc++) {
+              uint8_t* wfp8_parity = sm.w_fp8() + (vc & 1) * SMG::WFP8_PARITY_STRIDE;
+              float vsc0 = vsc_cache[vc][0], vsc1 = vsc_cache[vc][1];
+              float xv_acc[MG_N_HG][CT::NT_PER_WARP_XV][4] = {0};
+#pragma unroll
+              for (int wpass = 0; wpass < 2; ++wpass) {
+                if (wpass > 0) bar_sync_t<2, MATH_THREADS>();
+#pragma unroll
+                for (int g = 0; g < MG_N_HG; g++) {
+                  float* vc_sc = sm.w_head_sc_all() + g * SMG::WSC_GRP_STRIDE + vc * HPB;
+                  uint8_t* cur_wfp8 = wfp8_parity + g * SMG::WFP8_GRP_SIZE;
+                  float si0 = 1.f / vc_sc[gid], si1 = 1.f / vc_sc[gid + 8];
+                  float w0 = w_grp[g][0], w1 = w_grp[g][1];
+                  float w2 = w_grp[g][2], w3 = w_grp[g][3];
+                  float wn00 = w0 * vsc0 * si0, wn01 = w1 * vsc1 * si0;
+                  float wn10 = w2 * vsc0 * si1, wn11 = w3 * vsc1 * si1;
+                  Fp8WeightQuad wq = quantize_weight_quad_for_pass<KV::SCALE_FORMAT>(
+                      wn00, wn01, wn10, wn11, wpass);
+                  int wrow0 = gid, wrow1 = gid + 8;
+                  if constexpr (USE_WFP8_ROW_XOR) {
+                    wrow0 = wfp8_row_xor(wrow0);
+                    wrow1 = wfp8_row_xor(wrow1);
+                  }
+                  cur_wfp8[wrow0 * (BI + 16) + e0i] = wq.h0_e0;
+                  cur_wfp8[wrow0 * (BI + 16) + e1i] = wq.h0_e1;
+                  cur_wfp8[wrow1 * (BI + 16) + e0i] = wq.h1_e0;
+                  cur_wfp8[wrow1 * (BI + 16) + e1i] = wq.h1_e1;
+                }
+                bar_sync_t<2, MATH_THREADS>();
+
+#pragma unroll
+                for (int g = 0; g < MG_N_HG; g++) {
+                  uint8_t* cur_wfp8 = wfp8_parity + g * SMG::WFP8_GRP_SIZE;
+#pragma unroll
+                  for (int nt = 0; nt < CT::NT_PER_WARP_XV; nt++) {
+                    int dim = vc * CT::V_CHUNK + mwarp * (CT::NT_PER_WARP_XV * 8) + nt * 8;
+#pragma unroll
+                    for (int kstep = 0; kstep < CT::XV_KSTEPS; kstep++) {
+                      int ko = kstep * 32;
+                      uint32_t a0, a1, a2, a3, b0, b1;
+                      ldmatrix_load_A_fp8_layout<USE_WFP8_ROW_XOR>(a0, a1, a2, a3, cur_wfp8 + ko,
+                                                                   BI + 16, lane);
+                      d2_load_b_fp8<KV::KV_SMEM_STRIDE>(b0, b1, kv_smem, kstep * 32, dim, lane);
+                      MmaFp8Result r = mma_fp8_m16n8k32(
+                          a0, a1, a2, a3, b0, b1, xv_acc[g][nt][0], xv_acc[g][nt][1],
+                          xv_acc[g][nt][2], xv_acc[g][nt][3]);
+                      xv_acc[g][nt][0] = r.d0;
+                      xv_acc[g][nt][1] = r.d1;
+                      xv_acc[g][nt][2] = r.d2;
+                      xv_acc[g][nt][3] = r.d3;
+                    }
+                  }
+                }
+              }
+
+#pragma unroll
+              for (int g = 0; g < MG_N_HG; g++) {
+                float* vc_sc = sm.w_head_sc_all() + g * SMG::WSC_GRP_STRIDE + vc * HPB;
+#pragma unroll
+                for (int nt = 0; nt < CT::NT_PER_WARP_XV; nt++) {
+                  int ti_acc = vc * CT::NT_PER_WARP_XV + nt;
+                  float sc0 = vc_sc[gid], sc1 = vc_sc[gid + 8];
+                  acc_o[g][ti_acc][0] += xv_acc[g][nt][0] * sc0;
+                  acc_o[g][ti_acc][1] += xv_acc[g][nt][1] * sc0;
+                  acc_o[g][ti_acc][2] += xv_acc[g][nt][2] * sc1;
+                  acc_o[g][ti_acc][3] += xv_acc[g][nt][3] * sc1;
+                }
               }
             }
           }
@@ -1641,6 +1728,21 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 1)
                                  __grid_constant__ const PrefillColdParams cold) {
   prefill_mg_impl<MT, CM, NUM_HEADS, TOPK, PAGE_BLOCK_SIZE, /*DUAL_CACHE=*/false,
                   /*PAGE_BLOCK_SIZE_EXTRA=*/PAGE_BLOCK_SIZE, MG_N_HG_T>(
+      Q, KV_cache, indices, /*KV_cache_extra=*/nullptr, /*indices_extra=*/nullptr, output, out_lse,
+      attn_sink, cold);
+}
+
+// Single-cache full-tile wrapper for fixed-length inputs.
+template <ModelType MT, ComputeMode CM, int NUM_HEADS, int TOPK, int PAGE_BLOCK_SIZE,
+          int MG_N_HG_T = MG_N_HG_DEFAULT>
+__global__ void __launch_bounds__(BLOCK_THREADS, 1) sparse_mla_prefill_mg_fulltile_kernel(
+    const bf16* __restrict__ Q, const uint8_t* __restrict__ KV_cache,
+    const int32_t* __restrict__ indices, bf16* __restrict__ output, float* __restrict__ out_lse,
+    const float* __restrict__ attn_sink,  // [NUM_HEADS], nullable
+    __grid_constant__ const PrefillColdParams cold) {
+  prefill_mg_impl<MT, CM, NUM_HEADS, TOPK, PAGE_BLOCK_SIZE, /*DUAL_CACHE=*/false,
+                  /*PAGE_BLOCK_SIZE_EXTRA=*/PAGE_BLOCK_SIZE, MG_N_HG_T,
+                  /*ASSUME_FULL_TILES=*/true>(
       Q, KV_cache, indices, /*KV_cache_extra=*/nullptr, /*indices_extra=*/nullptr, output, out_lse,
       attn_sink, cold);
 }

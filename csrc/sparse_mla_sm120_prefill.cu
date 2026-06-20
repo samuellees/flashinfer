@@ -100,7 +100,7 @@ void launch_prefill_sg(const bf16* Q, const uint8_t* KV_cache, const int32_t* in
 // Single-cache MG dispatcher. MG_N_HG_T: 1 lets NUM_HEADS=16 through MG
 // (HEADS_PER_CTA=16, same shape as SG); 2 is the default for NH >= 32.
 template <ModelType MT, ComputeMode CM, int NUM_HEADS, int TOPK, int PAGE_BLOCK_SIZE,
-          int MG_N_HG_T = MG_N_HG_DEFAULT>
+          int MG_N_HG_T = MG_N_HG_DEFAULT, bool USE_FULLTILE_FASTPATH = false>
 void launch_prefill_mg(const bf16* Q, const uint8_t* KV_cache, const int32_t* indices,
                        const float* attn_sink, bf16* output, float* out_lse, float sm_scale,
                        int num_tokens, size_t stride_kv_block, const int* topk_length_ptr,
@@ -125,6 +125,21 @@ void launch_prefill_mg(const bf16* Q, const uint8_t* KV_cache, const int32_t* in
                          attn_sink,
                          topk_length_ptr,
                          /*topk_length_extra=*/(const int*)nullptr};
+
+  if constexpr (USE_FULLTILE_FASTPATH) {
+    if (topk_length_ptr == nullptr) {
+      auto fulltile_kernel =
+          sparse_mla_prefill_mg_fulltile_kernel<MT, CM, NUM_HEADS, TOPK, PAGE_BLOCK_SIZE, MG_N_HG_T>;
+      static bool configured_fulltile[kMaxCachedCudaDevices] = {};
+      configure_dynamic_smem_per_device(fulltile_kernel, smem_bytes, configured_fulltile);
+      cudaLaunchConfig_t config{grid, block, smem_bytes, stream, nullptr, 0};
+      void* args[] = {(void*)&Q,       (void*)&KV_cache,  (void*)&indices, (void*)&output,
+                      (void*)&out_lse, (void*)&attn_sink, (void*)&cold};
+      CUDA_CHECK(cudaLaunchKernelExC(&config, (const void*)fulltile_kernel, args));
+      return;
+    }
+  }
+
   cudaLaunchConfig_t config{grid, block, smem_bytes, stream, nullptr, 0};
   void* args[] = {(void*)&Q,       (void*)&KV_cache,  (void*)&indices, (void*)&output,
                   (void*)&out_lse, (void*)&attn_sink, (void*)&cold};
@@ -230,9 +245,16 @@ inline bool dispatch_v32(int num_heads, int topk, const bf16* Q, const uint8_t* 
       return true;
     }
     if (num_heads != 16) return false;
-    launch_prefill_sg<MT, ComputeMode::FP8, 16, 2048, 64>(Q, KV, indices, attn_sink, output,
-                                                          out_lse, sm_scale, num_tokens,
-                                                          stride_kv_block, topk_length_ptr, stream);
+    if constexpr (MT == ModelType::GLM_NSA) {
+      launch_prefill_mg<MT, ComputeMode::FP8, 16, 2048, 64, 1,
+                        /*USE_FULLTILE_FASTPATH=*/true>(
+          Q, KV, indices, attn_sink, output, out_lse, sm_scale, num_tokens, stride_kv_block,
+          topk_length_ptr, stream);
+    } else {
+      launch_prefill_sg<MT, ComputeMode::FP8, 16, 2048, 64>(
+          Q, KV, indices, attn_sink, output, out_lse, sm_scale, num_tokens, stride_kv_block,
+          topk_length_ptr, stream);
+    }
     return true;
   }
 
